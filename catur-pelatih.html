@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pelatih Catur Stockfish</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/chess.js/0.10.3/chess.min.js"></script>
+<style>
+:root{color-scheme:light dark;--bg:#e8edf0;--card:#fff;--ink:#17242c;--a:#1d6b78;--l:#dce3df;--d:#64858c}
+@media(prefers-color-scheme:dark){:root{--bg:#101a21;--card:#1b2932;--ink:#e6eef1;--a:#56b5bf}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px system-ui,sans-serif}
+main{max-width:460px;margin:auto;padding:12px}h1{font:700 22px Georgia,serif;margin:4px 0 10px}
+#bar{height:10px;background:#222;border-radius:5px;overflow:hidden;margin-bottom:8px}#fill{height:100%;width:50%;background:#fff;transition:width .3s}
+#wrap{position:relative}#board{display:grid;grid-template-columns:repeat(8,1fr);aspect-ratio:1}
+.s{border:0;padding:0;background:var(--l);font-size:min(10vw,44px);line-height:1;aspect-ratio:1;position:relative;font-family:"Segoe UI Symbol","Noto Sans Symbols2",serif}
+.s.k{background:var(--d)}.w{color:#fff;text-shadow:0 0 2px #000,0 0 2px #000}.b{color:#111}
+.s.sel{box-shadow:inset 0 0 0 4px #e8b33a}.s.last{background:#c9bd6a}.s.dot::after{content:"";position:absolute;inset:38%;border-radius:50%;background:#0006}
+svg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.row{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}
+button.m,select,input{font:inherit;padding:9px 10px;border-radius:8px;border:1px solid #8886;background:var(--card);color:var(--ink)}
+button.m{flex:1}button.on{background:var(--a);color:var(--bg);font-weight:700}
+#advice{background:var(--card);border-left:5px solid var(--a);padding:12px;min-height:92px}
+#advice b{font-size:20px}small{opacity:.75}input{width:100%}
+</style></head><body><main>
+<h1>Pelatih Catur</h1>
+<div class="row"><button class="m on" id="dl">Download bot Stockfish</button></div>
+<div id="bar"><div id="fill"></div></div>
+<div id="wrap"><div id="board"></div><svg id="arrow" viewBox="0 0 8 8"></svg></div>
+<div class="row" id="menu"></div>
+<div id="advice">Tekan tombol download dulu, lalu gerakkan bidak.</div>
+<div class="row">
+<select id="side" aria-label="Saran untuk"><option value="w">Aku putih</option><option value="b">Aku hitam</option><option value="x" selected>Saran dua sisi</option></select>
+<select id="opp" aria-label="Lawan"><option value="0">Lawan diisi manual</option><option value="5">Lawan bot mudah</option><option value="2">Lawan bot sedang</option><option value="1">Lawan bot kuat</option></select>
+<select id="promo" aria-label="Promosi"><option value="q">Promosi: menteri</option><option value="n">Promosi: kuda</option><option value="r">Promosi: benteng</option><option value="b">Promosi: gajah</option></select>
+</div>
+<div class="row"><button class="m" id="undo">Mundur</button><button class="m" id="flip">Balik papan</button><button class="m" id="reset">Ulang</button></div>
+<input id="fen" placeholder="Tempel posisi FEN lalu tekan Enter">
+<p><small id="hist"></small></p>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+if(typeof Chess==='undefined'){$('advice').textContent='Gagal memuat aturan catur. Nyalakan internet lalu muat ulang.';}
+const game=new Chess(), URL_SF='https://cdnjs.cloudflare.com/ajax/libs/stockfish.js/10.0.2/stockfish.js';
+const G={p:'♟',n:'♞',b:'♝',r:'♜',q:'♛',k:'♚'}, V={p:1,n:3,b:3,r:5,q:9,k:100};
+const NAMA={p:'pion',n:'kuda',b:'gajah',r:'benteng',q:'menteri',k:'raja'};
+const MENU={menang:'Menang',brilian:'Brilian',serang:'Menyerang',aman:'Aman',analisis:'Analisis'};
+let engine,ready=false,busy=false,again=false,fenNow='',lines=[],depth=0,done=false,mode='menang',sel=null,flip=false,last=null,pick=null,before=null,grade='';
+
+/* ---- engine ---- */
+const db=()=>new Promise((ok,no)=>{const r=indexedDB.open('catur',1);r.onupgradeneeded=()=>r.result.createObjectStore('f');r.onsuccess=()=>ok(r.result);r.onerror=no});
+async function cache(val){try{const d=await db();return await new Promise(ok=>{const s=d.transaction('f',val?'readwrite':'readonly').objectStore('f');const r=val?s.put(val,'sf'):s.get('sf');r.onsuccess=()=>ok(r.result);r.onerror=()=>ok()})}catch(e){}}
+async function load(){
+  $('dl').disabled=true;
+  try{
+    let code=await cache();
+    if(!code){
+      const res=await fetch(URL_SF);if(!res.ok)throw 0;
+      const rd=res.body.getReader(),dec=new TextDecoder();code='';let n=0;
+      for(;;){const {done:d,value}=await rd.read();if(d)break;n+=value.length;code+=dec.decode(value,{stream:true});$('dl').textContent='Mengunduh… '+(n/1048576).toFixed(1)+' MB'}
+      await cache(code);
+    }
+    engine=new Worker(URL.createObjectURL(new Blob([code],{type:'text/javascript'})));
+    engine.onmessage=e=>onMsg(String(e.data));
+    engine.onerror=()=>fail();
+    engine.postMessage('uci');engine.postMessage('setoption name MultiPV value 5');engine.postMessage('isready');
+  }catch(e){fail()}
+}
+function fail(){$('dl').disabled=false;$('dl').textContent='Coba download lagi';$('advice').textContent='Bot gagal dimuat. Cek internet dan buka file ini di Chrome.'}
+function onMsg(s){
+  if(s==='readyok'){ready=true;$('dl').textContent='Bot siap (tersimpan di HP/PC)';analyze();return}
+  if(s.startsWith('bestmove')){
+    busy=false;
+    if(again){again=false;analyze();return}
+    done=true;show();botMove();return;
+  }
+  const m=s.match(/ depth (\d+).* multipv (\d+) score (cp|mate) (-?\d+).* pv (.+)/);
+  if(!m||again||/bound/.test(s))return;
+  const val=+m[4], score=m[3]==='cp'?val:(val>0?100000-val*100:-100000-val*100);
+  depth=+m[1];lines[m[2]-1]={score,mate:m[3]==='mate'?val:null,pv:m[5].split(' ')};
+  show();
+}
+function analyze(){
+  if(!ready)return;
+  if(busy){again=true;engine.postMessage('stop');return}
+  lines=[];depth=0;done=false;fenNow=game.fen();
+  if(game.game_over()){show();return}
+  busy=true;engine.postMessage('position fen '+fenNow);engine.postMessage('go movetime 2500');
+}
+
+/* ---- logika saran ---- */
+const obj=u=>({from:u.slice(0,2),to:u.slice(2,4),promotion:u[4]});
+function info(u){
+  const c=new Chess(fenNow),m=c.move(obj(u));if(!m)return null;
+  const hit=c.moves({verbose:true}).filter(x=>x.to===m.to);
+  let risk=0;
+  if(hit.length){
+    const low=hit.reduce((a,b)=>V[a.piece]<V[b.piece]?a:b);
+    c.move(low);const back=c.moves({verbose:true}).some(x=>x.to===m.to);c.undo();
+    const net=V[m.piece]-(m.captured?V[m.captured]:0);
+    risk=back?net-V[low.piece]:net;
+  }
+  return {m,risk,check:c.in_check()};
+}
+function choose(){
+  const L=lines.filter(Boolean);if(!L.length)return null;
+  const best=L[0], near=d=>L.filter(l=>best.score-l.score<=d);
+  let l,note='';
+  if(mode==='brilian'){
+    l=near(60).find(x=>{const i=info(x.pv[0]);return i&&x.score>-50&&i.m.piece!=='p'&&i.risk>=2});
+    note=l?'Langkah brilian: pengorbanan yang tetap menguntungkan.':'Belum ada peluang brilian di posisi ini. Ini langkah terbaiknya.';
+  }else if(mode==='serang'){
+    l=near(100).find(x=>{const i=info(x.pv[0]);return i&&(i.check||i.m.captured)});
+    note=l?'Serangan yang masih sehat.':'Belum ada serangan bagus. Perkuat posisi dulu.';
+  }else if(mode==='aman'){
+    l=near(80).find(x=>{const i=info(x.pv[0]);return i&&i.risk<=0});
+    note=l?'Bidak yang jalan tidak bisa dimakan dengan untung.':'Semua pilihan punya risiko. Ini yang terkuat.';
+  }
+  l=l||best;
+  if(mode==='menang')note=l.mate>0?'Skakmat dalam '+l.mate+' langkah!':l.mate<0?'Lawan bisa skakmat, ini pertahanan terbaik.':l.score>200?'Kamu unggul jauh, terus tekan.':l.score<-200?'Kamu tertinggal, main hati-hati.':'Posisi masih imbang.';
+  return {l,note};
+}
+const txt=u=>{const i=info(u);return i?i.m.san:u};
+const skor=l=>{const k=game.turn()==='w'?1:-1;return l.mate!==null?'M'+l.mate*k:(l.score*k/100).toFixed(2)};
+function show(){
+  pick=null;
+  if(game.game_over()){$('advice').textContent=game.in_checkmate()?'Skakmat! '+(game.turn()==='w'?'Hitam':'Putih')+' menang.':'Permainan seri.';draw();return}
+  const c=choose();if(!c||fenNow!==game.fen())return;
+  const top=lines[0],w=(game.turn()==='w'?1:-1)*top.score;
+  $('fill').style.width=Math.max(3,Math.min(97,50+w/12))+'%';
+  if(before&&depth>=10&&!grade){
+    const loss=before+top.score;
+    grade=loss<=30?'Langkah tadi bagus sekali':loss<=90?'Langkah tadi cukup baik':loss<=200?'Langkah tadi kurang tepat':'Langkah tadi blunder';
+  }
+  const mine=$('side').value==='x'||$('side').value===game.turn();
+  let h=grade?'<small>'+grade+'</small><br>':'';
+  if(!mine)h+='Giliran lawan. Masukkan langkah lawan.';
+  else if(mode==='analisis')h+=lines.filter(Boolean).slice(0,3).map((l,i)=>(i+1)+'. <b>'+txt(l.pv[0])+'</b> ('+skor(l)+') <small>'+lanjut(l)+'</small>').join('<br>');
+  else{const i=info(c.l.pv[0]);if(i){h+='<b>'+NAMA[i.m.piece]+' '+i.m.from+' ke '+i.m.to+'</b> ('+skor(c.l)+')<br>'+c.note+'<br><small>Lanjutan: '+lanjut(c.l)+'</small>'}}
+  if(mine)pick=c.l.pv[0];
+  $('advice').innerHTML=h+'<br><small>Kedalaman '+depth+(done?'':' , masih menghitung…')+'</small>';
+  draw();
+}
+function lanjut(l){const c=new Chess(fenNow),o=[];for(const u of l.pv.slice(0,5)){const m=c.move(obj(u));if(!m)break;o.push(m.san)}return o.join(' ')}
+function botMove(){
+  const n=+$('opp').value,s=$('side').value;
+  if(!n||s==='x'||game.turn()===s||game.game_over()||!lines[0])return;
+  const pool=lines.filter(Boolean).slice(0,n),u=pool[Math.random()*pool.length|0].pv[0],f=game.fen();
+  setTimeout(()=>{if(game.fen()===f)play(obj(u))},300);
+}
+
+/* ---- papan ---- */
+const xy=q=>{let x=q.charCodeAt(0)-97,y=8-q[1];return flip?[7-x,7-y]:[x,y]};
+function draw(){
+  const B=$('board');B.innerHTML='';
+  const dots=sel?game.moves({square:sel,verbose:true}).map(m=>m.to):[];
+  for(let i=0;i<64;i++){
+    const k=flip?63-i:i,q='abcdefgh'[k%8]+(8-(k>>3)),p=game.get(q),e=document.createElement('button');
+    e.className='s'+((k%8+(k>>3))%2?' k':'')+(q===sel?' sel':'')+(last&&(last.from===q||last.to===q)?' last':'')+(dots.includes(q)?' dot':'');
+    e.setAttribute('aria-label',q+(p?' '+NAMA[p.type]:''));
+    if(p)e.innerHTML='<span class="'+p.color+'">'+G[p.type]+'\uFE0E</span>';
+    e.onclick=()=>tap(q);B.appendChild(e);
+  }
+  if(pick){const a=xy(pick.slice(0,2)),b=xy(pick.slice(2,4));
+    $('arrow').innerHTML='<line x1="'+(a[0]+.5)+'" y1="'+(a[1]+.5)+'" x2="'+(b[0]+.5)+'" y2="'+(b[1]+.5)+'" stroke="#e0672f" stroke-width=".16" stroke-linecap="round" opacity=".85"/><circle cx="'+(b[0]+.5)+'" cy="'+(b[1]+.5)+'" r=".25" fill="#e0672f" opacity=".85"/>';
+  }else $('arrow').innerHTML='';
+  $('hist').textContent=game.history().join(' ');
+}
+function tap(q){
+  if(sel&&play({from:sel,to:q,promotion:$('promo').value}))return;
+  const p=game.get(q);sel=p&&p.color===game.turn()?q:null;draw();
+}
+function play(mv){
+  const prev=done&&lines[0]&&fenNow===game.fen()?lines[0].score:null;
+  const m=game.move(mv);if(!m)return false;
+  before=prev;grade='';last=m;sel=null;changed();return true;
+}
+function changed(){pick=null;draw();$('advice').textContent=ready?'Menganalisis…':'Download bot dulu untuk dapat saran.';analyze();if(game.game_over())show()}
+for(const k in MENU){const b=document.createElement('button');b.className='m'+(k===mode?' on':'');b.textContent=MENU[k];
+  b.onclick=()=>{mode=k;[...$('menu').children].forEach(x=>x.classList.toggle('on',x===b));if(lines[0])show()};$('menu').appendChild(b)}
+$('dl').onclick=load;
+$('undo').onclick=()=>{game.undo();if($('opp').value!=='0'&&$('side').value!=='x'&&game.turn()!==$('side').value)game.undo();last=before=sel=null;grade='';changed()};
+$('reset').onclick=()=>{game.reset();last=before=sel=null;grade='';changed()};
+$('flip').onclick=()=>{flip=!flip;draw()};
+$('side').onchange=()=>{flip=$('side').value==='b';changed()};
+$('opp').onchange=changed;
+$('fen').onchange=e=>{if(game.load(e.target.value.trim())){last=before=sel=null;grade='';changed()}else $('advice').textContent='FEN tidak valid. Salin ulang posisinya.'};
+draw();
+</script></body></html>
